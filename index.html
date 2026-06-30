@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>錠剤カウンター</title>
+<style>
+  :root{
+    --bg:#F5F5F2;
+    --surface:#FFFFFF;
+    --surface-2:#EFEFEC;
+    --border:#D8D8D3;
+    --border-strong:#B8B8B2;
+    --text-primary:#1C1C1A;
+    --text-secondary:#5F5F5A;
+    --accent:#185FA5;
+    --accent-bg:#E6F1FB;
+    --green:#0F6E56;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--text-primary);
+    font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Yu Gothic",sans-serif;
+    height:100%;}
+  body{padding:16px;padding-bottom:max(16px,env(safe-area-inset-bottom));}
+  h1{font-size:17px;font-weight:600;margin:0 0 12px;text-align:center;}
+  .stage{position:relative;width:100%;aspect-ratio:4/3;background:#000;border-radius:14px;
+    overflow:hidden;border:1px solid var(--border);}
+  video{width:100%;height:100%;object-fit:cover;display:block;}
+  canvas#overlay{position:absolute;top:0;left:0;width:100%;height:100%;}
+  #hint{position:absolute;bottom:8px;left:8px;right:8px;font-size:12px;color:var(--text-secondary);
+    background:rgba(255,255,255,0.92);padding:6px 10px;border-radius:8px;text-align:center;}
+  .row{display:flex;gap:8px;margin-top:12px;}
+  button{font-size:15px;height:48px;border-radius:10px;border:1px solid var(--border-strong);
+    background:var(--surface);color:var(--text-primary);font-weight:500;}
+  button:active{transform:scale(0.98);}
+  #shotBtn{flex:1;background:var(--accent);color:#fff;border:none;}
+  #resetBtn{width:96px;}
+  .countCard{margin-top:12px;background:var(--surface);border-radius:12px;padding:16px;
+    display:flex;align-items:center;justify-content:space-between;border:1px solid var(--border);}
+  .countCard span:first-child{font-size:13px;color:var(--text-secondary);}
+  #countOut{font-size:34px;font-weight:700;}
+  #controls{display:none;flex-direction:column;gap:10px;margin-top:12px;}
+  .note{font-size:12px;color:var(--text-secondary);}
+  .sliderRow{display:flex;align-items:center;gap:10px;}
+  .sliderRow span{font-size:13px;color:var(--text-secondary);min-width:48px;}
+  input[type=range]{flex:1;}
+  .toggleRow{display:flex;gap:8px;}
+  .toggleRow button{flex:1;height:40px;font-size:13px;}
+  .toggleRow button.active{border:2px solid var(--accent);background:var(--accent-bg);color:var(--accent);}
+</style>
+</head>
+<body>
+
+<h1>錠剤カウンター</h1>
+
+<div class="stage">
+  <video id="cam" playsinline autoplay muted></video>
+  <canvas id="overlay"></canvas>
+  <div id="hint">背景とコントラストがつくように薬を並べて撮影してください</div>
+</div>
+
+<div class="row">
+  <button id="shotBtn">撮影してカウント</button>
+  <button id="resetBtn">やり直し</button>
+</div>
+
+<div class="countCard">
+  <span>検出個数</span>
+  <span id="countOut">0</span>
+</div>
+
+<div id="controls">
+  <div class="note">丸印をタップで削除、印のない場所をタップで追加できます</div>
+  <div class="sliderRow">
+    <span>感度</span>
+    <input type="range" id="thresh" min="-40" max="40" step="1" value="0">
+  </div>
+  <div class="toggleRow">
+    <button id="lightBtn" class="active">薬が背景より明るい</button>
+    <button id="darkBtn">薬が背景より暗い</button>
+  </div>
+</div>
+
+<script>
+(function(){
+  var video = document.getElementById('cam');
+  var overlay = document.getElementById('overlay');
+  var octx = overlay.getContext('2d');
+  var shotBtn = document.getElementById('shotBtn');
+  var resetBtn = document.getElementById('resetBtn');
+  var countOut = document.getElementById('countOut');
+  var controls = document.getElementById('controls');
+  var threshSlider = document.getElementById('thresh');
+  var lightBtn = document.getElementById('lightBtn');
+  var darkBtn = document.getElementById('darkBtn');
+  var hint = document.getElementById('hint');
+
+  var stream = null;
+  var frozen = false;
+  var workCanvas = document.createElement('canvas');
+  var wctx = workCanvas.getContext('2d', {willReadFrequently:true});
+  var WORK_W = 360, WORK_H = 270;
+  var lastFrameImageData = null;
+  var pillsAuto = [];
+  var pillsManual = [];
+  var polarity = 'light';
+
+  function fitOverlay(){
+    var r = video.getBoundingClientRect();
+    overlay.width = r.width;
+    overlay.height = r.height;
+  }
+
+  function startCam(){
+    frozen = false;
+    controls.style.display = 'none';
+    hint.style.display = 'block';
+    hint.textContent = '背景とコントラストがつくように薬を並べて撮影してください';
+    shotBtn.textContent = '撮影してカウント';
+    octx.clearRect(0,0,overlay.width,overlay.height);
+    countOut.textContent = '0';
+    pillsAuto = [];
+    pillsManual = [];
+    navigator.mediaDevices.getUserMedia({video:{facingMode:'environment', width:{ideal:1280}, height:{ideal:960}}})
+      .then(function(s){
+        stream = s;
+        video.srcObject = s;
+        video.onloadedmetadata = function(){ video.play(); fitOverlay(); };
+      })
+      .catch(function(err){
+        hint.textContent = 'カメラを起動できませんでした。設定アプリ > Safari(またはChrome) > カメラ、で許可をご確認ください。';
+      });
+  }
+
+  function stopCam(){
+    if(stream){ stream.getTracks().forEach(function(t){ t.stop(); }); stream = null; }
+  }
+
+  function otsuThreshold(hist, total){
+    var sum = 0;
+    for(var i=0;i<256;i++) sum += i*hist[i];
+    var sumB=0, wB=0, wF=0, maxVar=0, threshold=0;
+    for(var t=0;t<256;t++){
+      wB += hist[t];
+      if(wB===0) continue;
+      wF = total - wB;
+      if(wF===0) break;
+      sumB += t*hist[t];
+      var mB = sumB/wB;
+      var mF = (sum-sumB)/wF;
+      var v = wB*wF*(mB-mF)*(mB-mF);
+      if(v > maxVar){ maxVar = v; threshold = t; }
+    }
+    return threshold;
+  }
+
+  function processFrame(){
+    wctx.drawImage(video, 0, 0, WORK_W, WORK_H);
+    lastFrameImageData = wctx.getImageData(0,0,WORK_W,WORK_H);
+    runDetection();
+  }
+
+  function runDetection(){
+    if(!lastFrameImageData) return;
+    var data = lastFrameImageData.data;
+    var w = WORK_W, h = WORK_H;
+    var gray = new Uint8ClampedArray(w*h);
+    var hist = new Array(256).fill(0);
+    for(var i=0;i<w*h;i++){
+      var r=data[i*4], g=data[i*4+1], b=data[i*4+2];
+      var v = (0.299*r+0.587*g+0.114*b)|0;
+      gray[i] = v; hist[v]++;
+    }
+    var otsu = otsuThreshold(hist, w*h);
+    var t = otsu + parseInt(threshSlider.value,10);
+
+    var binary = new Uint8Array(w*h);
+    for(var i=0;i<w*h;i++){
+      var isFg = polarity==='light' ? gray[i] > t : gray[i] < t;
+      binary[i] = isFg ? 1 : 0;
+    }
+
+    var visited = new Uint8Array(w*h);
+    var minArea = Math.max(8, (w*h)*0.0008);
+    var maxArea = (w*h)*0.18;
+    var components = [];
+    var stack = new Int32Array(w*h);
+
+    for(var idx=0; idx<w*h; idx++){
+      if(binary[idx]===1 && !visited[idx]){
+        var sp=0; stack[sp++]=idx; visited[idx]=1;
+        var area=0, sumX=0, sumY=0;
+        var minX=w,maxX=0,minY=h,maxY=0;
+        while(sp>0){
+          var cur = stack[--sp];
+          var cx = cur % w, cy = (cur/w)|0;
+          area++; sumX+=cx; sumY+=cy;
+          if(cx<minX)minX=cx; if(cx>maxX)maxX=cx;
+          if(cy<minY)minY=cy; if(cy>maxY)maxY=cy;
+          var nb = [cur-1, cur+1, cur-w, cur+w];
+          for(var n=0;n<4;n++){
+            var ni = nb[n];
+            if(ni>=0 && ni<w*h && !visited[ni] && binary[ni]===1){
+              if(n<2 && ((cur%w===0 && n===0)||(cur%w===w-1 && n===1))) continue;
+              visited[ni]=1; stack[sp++]=ni;
+            }
+          }
+        }
+        if(area>=minArea && area<=maxArea){
+          var bw=maxX-minX, bh=maxY-minY;
+          var fill = area / Math.max(1,(bw+1)*(bh+1));
+          if(fill > 0.35){
+            components.push({x:sumX/area, y:sumY/area, r:Math.sqrt(area/Math.PI)});
+          }
+        }
+      }
+    }
+    pillsAuto = components;
+    pillsManual = [];
+    redraw();
+  }
+
+  function redraw(){
+    octx.clearRect(0,0,overlay.width,overlay.height);
+    var sx = overlay.width / WORK_W, sy = overlay.height / WORK_H;
+    octx.lineWidth = 2;
+    pillsAuto.forEach(function(p){
+      octx.beginPath();
+      octx.arc(p.x*sx, p.y*sy, Math.max(8,p.r*Math.min(sx,sy)), 0, Math.PI*2);
+      octx.strokeStyle = '#0F6E56';
+      octx.stroke();
+    });
+    pillsManual.forEach(function(p){
+      octx.beginPath();
+      octx.arc(p.x, p.y, 10, 0, Math.PI*2);
+      octx.strokeStyle = '#185FA5';
+      octx.stroke();
+    });
+    countOut.textContent = String(pillsAuto.length + pillsManual.length);
+  }
+
+  overlay.addEventListener('click', function(e){
+    if(!frozen) return;
+    var rect = overlay.getBoundingClientRect();
+    var x = e.clientX - rect.left, y = e.clientY - rect.top;
+    var sx = overlay.width / WORK_W, sy = overlay.height / WORK_H;
+
+    var hitIdx=-1, hitDist=Infinity;
+    pillsAuto.forEach(function(p,i){
+      var px=p.x*sx, py=p.y*sy, d=Math.hypot(px-x,py-y);
+      if(d < Math.max(14,p.r*Math.min(sx,sy)) && d<hitDist){ hitDist=d; hitIdx=i; }
+    });
+    if(hitIdx>=0){ pillsAuto.splice(hitIdx,1); redraw(); return; }
+
+    var hitIdx2=-1; hitDist=Infinity;
+    pillsManual.forEach(function(p,i){
+      var d=Math.hypot(p.x-x,p.y-y);
+      if(d<16 && d<hitDist){ hitDist=d; hitIdx2=i; }
+    });
+    if(hitIdx2>=0){ pillsManual.splice(hitIdx2,1); redraw(); return; }
+
+    pillsManual.push({x:x,y:y});
+    redraw();
+  });
+
+  shotBtn.addEventListener('click', function(){
+    if(!frozen){
+      frozen = true;
+      fitOverlay();
+      workCanvas.width = WORK_W; workCanvas.height = WORK_H;
+      processFrame();
+      video.pause();
+      stopCam();
+      controls.style.display = 'flex';
+      hint.style.display = 'none';
+      shotBtn.textContent = 'もう一度撮影';
+    } else {
+      startCam();
+    }
+  });
+
+  resetBtn.addEventListener('click', startCam);
+  threshSlider.addEventListener('input', function(){ if(frozen) runDetection(); });
+  lightBtn.addEventListener('click', function(){
+    polarity='light'; lightBtn.classList.add('active'); darkBtn.classList.remove('active');
+    if(frozen) runDetection();
+  });
+  darkBtn.addEventListener('click', function(){
+    polarity='dark'; darkBtn.classList.add('active'); lightBtn.classList.remove('active');
+    if(frozen) runDetection();
+  });
+
+  window.addEventListener('resize', function(){ if(!frozen) fitOverlay(); });
+  startCam();
+})();
+</script>
+</body>
+</html>
