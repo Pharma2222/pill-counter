@@ -23,9 +23,11 @@
     height:100%;}
   body{padding:16px;padding-bottom:max(16px,env(safe-area-inset-bottom));}
   h1{font-size:17px;font-weight:600;margin:0 0 12px;text-align:center;}
-  .stage{position:relative;width:100%;aspect-ratio:4/3;background:#000;border-radius:14px;
+  /* aspect-ratio 8/9 = 縦が横の約1.125倍。以前(4/3=0.75倍)の約1.5倍の高さ。 */
+  .stage{position:relative;width:100%;aspect-ratio:8/9;background:#000;border-radius:14px;
     overflow:hidden;border:1px solid var(--border);}
-  video{width:100%;height:100%;object-fit:cover;display:block;}
+  video,canvas#snap{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;display:block;}
+  canvas#snap{display:none;}
   canvas#overlay{position:absolute;top:0;left:0;width:100%;height:100%;}
   #hint{position:absolute;bottom:8px;left:8px;right:8px;font-size:12px;color:var(--text-secondary);
     background:rgba(255,255,255,0.92);padding:6px 10px;border-radius:8px;text-align:center;}
@@ -55,6 +57,7 @@
 
 <div class="stage">
   <video id="cam" playsinline autoplay muted></video>
+  <canvas id="snap"></canvas>
   <canvas id="overlay"></canvas>
   <div id="hint">背景とコントラストがつくように薬を並べて撮影してください</div>
 </div>
@@ -84,6 +87,8 @@
 <script>
 (function(){
   var video = document.getElementById('cam');
+  var snap = document.getElementById('snap');
+  var sctx = snap.getContext('2d');
   var overlay = document.getElementById('overlay');
   var octx = overlay.getContext('2d');
   var shotBtn = document.getElementById('shotBtn');
@@ -99,7 +104,8 @@
   var frozen = false;
   var workCanvas = document.createElement('canvas');
   var wctx = workCanvas.getContext('2d', {willReadFrequently:true});
-  var WORK_W = 360, WORK_H = 270;
+  // 表示比率(8/9)に合わせた処理解像度。以前(360x270)より高精細。
+  var WORK_W = 400, WORK_H = 450;
   var lastFrameImageData = null;
   var pillsAuto = [];
   var pillsManual = [];
@@ -111,6 +117,19 @@
     overlay.height = r.height;
   }
 
+  // object-fit:cover と同じ「中央切り抜き」で映像を描画する。
+  // これで表示と検出範囲が一致し、丸印がズレない。
+  function drawCover(ctx, dw, dh){
+    var vw = video.videoWidth, vh = video.videoHeight;
+    if(!vw || !vh) return false;
+    var targetAspect = dw/dh, srcAspect = vw/vh;
+    var sx, sy, sw, sh;
+    if(srcAspect > targetAspect){ sh = vh; sw = vh*targetAspect; sx = (vw-sw)/2; sy = 0; }
+    else { sw = vw; sh = vw/targetAspect; sx = 0; sy = (vh-sh)/2; }
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, dw, dh);
+    return true;
+  }
+
   function startCam(){
     frozen = false;
     controls.style.display = 'none';
@@ -118,10 +137,12 @@
     hint.textContent = '背景とコントラストがつくように薬を並べて撮影してください';
     shotBtn.textContent = '撮影してカウント';
     octx.clearRect(0,0,overlay.width,overlay.height);
+    snap.style.display = 'none';
+    video.style.display = 'block';
     countOut.textContent = '0';
     pillsAuto = [];
     pillsManual = [];
-    navigator.mediaDevices.getUserMedia({video:{facingMode:'environment', width:{ideal:1280}, height:{ideal:960}}})
+    navigator.mediaDevices.getUserMedia({video:{facingMode:'environment', width:{ideal:1920}, height:{ideal:1080}}})
       .then(function(s){
         stream = s;
         video.srcObject = s;
@@ -154,8 +175,40 @@
     return threshold;
   }
 
+  // 3x3 平均ぼかし。撮影ノイズを減らし誤検出を抑える。
+  function boxBlur(src, w, h){
+    var out = new Uint8ClampedArray(w*h);
+    for(var y=0;y<h;y++){
+      for(var x=0;x<w;x++){
+        var s=0, c=0;
+        for(var dy=-1;dy<=1;dy++){
+          var ny=y+dy; if(ny<0||ny>=h) continue;
+          for(var dx=-1;dx<=1;dx++){
+            var nx=x+dx; if(nx<0||nx>=w) continue;
+            s += src[ny*w+nx]; c++;
+          }
+        }
+        out[y*w+x] = s/c;
+      }
+    }
+    return out;
+  }
+
+  // 収縮(erosion)。接触している錠剤の境界を細らせて分離しやすくする。
+  function erode(src, w, h){
+    var out = new Uint8Array(w*h);
+    for(var y=1;y<h-1;y++){
+      for(var x=1;x<w-1;x++){
+        var i=y*w+x;
+        if(src[i] && src[i-1] && src[i+1] && src[i-w] && src[i+w]) out[i]=1;
+      }
+    }
+    return out;
+  }
+
   function processFrame(){
-    wctx.drawImage(video, 0, 0, WORK_W, WORK_H);
+    workCanvas.width = WORK_W; workCanvas.height = WORK_H;
+    if(!drawCover(wctx, WORK_W, WORK_H)) return;
     lastFrameImageData = wctx.getImageData(0,0,WORK_W,WORK_H);
     runDetection();
   }
@@ -165,12 +218,14 @@
     var data = lastFrameImageData.data;
     var w = WORK_W, h = WORK_H;
     var gray = new Uint8ClampedArray(w*h);
-    var hist = new Array(256).fill(0);
     for(var i=0;i<w*h;i++){
       var r=data[i*4], g=data[i*4+1], b=data[i*4+2];
-      var v = (0.299*r+0.587*g+0.114*b)|0;
-      gray[i] = v; hist[v]++;
+      gray[i] = (0.299*r+0.587*g+0.114*b)|0;
     }
+    gray = boxBlur(gray, w, h);
+
+    var hist = new Array(256).fill(0);
+    for(var i=0;i<w*h;i++) hist[gray[i]]++;
     var otsu = otsuThreshold(hist, w*h);
     var t = otsu + parseInt(threshSlider.value,10);
 
@@ -179,9 +234,11 @@
       var isFg = polarity==='light' ? gray[i] > t : gray[i] < t;
       binary[i] = isFg ? 1 : 0;
     }
+    // 接触錠剤を分離するため1回収縮
+    binary = erode(binary, w, h);
 
     var visited = new Uint8Array(w*h);
-    var minArea = Math.max(8, (w*h)*0.0008);
+    var minArea = Math.max(12, (w*h)*0.0006);
     var maxArea = (w*h)*0.18;
     var components = [];
     var stack = new Int32Array(w*h);
@@ -209,8 +266,9 @@
         if(area>=minArea && area<=maxArea){
           var bw=maxX-minX, bh=maxY-minY;
           var fill = area / Math.max(1,(bw+1)*(bh+1));
-          if(fill > 0.35){
-            components.push({x:sumX/area, y:sumY/area, r:Math.sqrt(area/Math.PI)});
+          if(fill > 0.3){
+            // 収縮で縮んだぶん半径を少し戻す
+            components.push({x:sumX/area, y:sumY/area, r:Math.sqrt(area/Math.PI)+1.5});
           }
         }
       }
@@ -265,9 +323,14 @@
 
   shotBtn.addEventListener('click', function(){
     if(!frozen){
+      if(!video.videoWidth){ return; }
       frozen = true;
       fitOverlay();
-      workCanvas.width = WORK_W; workCanvas.height = WORK_H;
+      // 撮影した瞬間の映像を snap キャンバスに固定表示（カメラ停止後も黒くならない）
+      snap.width = WORK_W*2; snap.height = WORK_H*2;
+      drawCover(sctx, snap.width, snap.height);
+      snap.style.display = 'block';
+      video.style.display = 'none';
       processFrame();
       video.pause();
       stopCam();
