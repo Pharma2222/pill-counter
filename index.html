@@ -227,7 +227,7 @@
     var hist = new Array(256).fill(0);
     for(var i=0;i<w*h;i++) hist[gray[i]]++;
     var otsu = otsuThreshold(hist, w*h);
-    var t = otsu + parseInt(threshSlider.value,10);
+    var t = otsu - parseInt(threshSlider.value,10);  // スライダーの左右を反転
 
     var binary = new Uint8Array(w*h);
     for(var i=0;i<w*h;i++){
